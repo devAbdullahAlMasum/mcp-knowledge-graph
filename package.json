@@ -1,7 +1,7 @@
 {
   "name": "mcp-knowledge-graph",
-  "version": "1.2.0",
-  "description": "MCP server enabling persistent memory for AI models through a local knowledge graph",
+  "version": "2.0.0",
+  "description": "MCP server enabling multi-user persistent memory for AI models through a cloud-based knowledge graph using Turso",
   "license": "MIT",
   "author": "Shane Holloman",
   "homepage": "https://github.com/shaneholloman/mcp-knowledge-graph",
@@ -23,11 +23,17 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.0.1",
+    "@libsql/client": "^0.14.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.1",
+    "cors": "^2.8.5",
     "minimist": "^1.2.8"
   },
   "devDependencies": {
     "@types/minimist": "^1.2.5",
     "@types/node": "^22.9.3",
+    "@types/express": "^5.0.0",
+    "@types/cors": "^2.8.17",
     "shx": "^0.3.4",
     "typescript": "^5.6.2"
   }

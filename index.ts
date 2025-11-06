@@ -6,386 +6,556 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { promises as fs } from 'fs';
-import { existsSync } from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import { createClient, Client } from '@libsql/client';
+import express from 'express';
+import cors from 'cors';
+import dotenv from 'dotenv';
 import minimist from 'minimist';
-import { isAbsolute } from 'path';
 
-// Parse args and handle paths safely
+// Load environment variables
+dotenv.config();
+
+// Parse command line arguments
 const argv = minimist(process.argv.slice(2));
-let memoryPath = argv['memory-path'];
 
-// If a custom path is provided, ensure it's absolute
-if (memoryPath && !isAbsolute(memoryPath)) {
-    memoryPath = path.resolve(process.cwd(), memoryPath);
+// Database configuration
+const TURSO_DATABASE_URL = process.env.TURSO_DATABASE_URL;
+const TURSO_AUTH_TOKEN = process.env.TURSO_AUTH_TOKEN;
+const USER_API_PORT = parseInt(process.env.USER_API_PORT || '3001');
+const USER_API_SECRET = process.env.USER_API_SECRET || 'default-secret-change-me';
+
+if (!TURSO_DATABASE_URL || !TURSO_AUTH_TOKEN) {
+  console.error('Error: TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be set in environment variables');
+  process.exit(1);
 }
 
-// Define the base directory for memory files
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// Initialize Turso client
+const db = createClient({
+  url: TURSO_DATABASE_URL,
+  authToken: TURSO_AUTH_TOKEN,
+});
 
-// Handle memory path - could be a file or directory
-let baseMemoryPath: string;
-if (memoryPath) {
-  // If memory-path points to a .jsonl file, use its directory as the base
-  if (memoryPath.endsWith('.jsonl')) {
-    baseMemoryPath = path.dirname(memoryPath);
-  } else {
-    // Otherwise treat it as a directory
-    baseMemoryPath = memoryPath;
-  }
-} else {
-  baseMemoryPath = __dirname;
+// Database interfaces
+interface User {
+  id: string;
+  username: string;
+  created_at: string;
 }
 
-// Simple marker to identify our files - prevents writing to unrelated JSONL files
-const FILE_MARKER = {
-  type: "_aim",
-  source: "mcp-knowledge-graph"
-};
-
-// Project detection - look for common project markers
-function findProjectRoot(startDir: string = process.cwd()): string | null {
-  const projectMarkers = ['.git', 'package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod'];
-  let currentDir = startDir;
-  const maxDepth = 5;
-
-  for (let i = 0; i < maxDepth; i++) {
-    // Check for project markers
-    for (const marker of projectMarkers) {
-      if (existsSync(path.join(currentDir, marker))) {
-        return currentDir;
-      }
-    }
-
-    // Move up one directory
-    const parentDir = path.dirname(currentDir);
-    if (parentDir === currentDir) {
-      // Reached root directory
-      break;
-    }
-    currentDir = parentDir;
-  }
-
-  return null;
-}
-
-// Function to get memory file path based on context and optional location override
-function getMemoryFilePath(context?: string, location?: 'project' | 'global'): string {
-  const filename = context ? `memory-${context}.jsonl` : 'memory.jsonl';
-  
-  // If location is explicitly specified, use it
-  if (location === 'global') {
-    return path.join(baseMemoryPath, filename);
-  }
-  
-  if (location === 'project') {
-    const projectRoot = findProjectRoot();
-    if (projectRoot) {
-      const aimDir = path.join(projectRoot, '.aim');
-      return path.join(aimDir, filename); // Will create .aim if it doesn't exist
-    } else {
-      throw new Error('No project detected - cannot use project location');
-    }
-  }
-  
-  // Auto-detect logic (existing behavior)
-  const projectRoot = findProjectRoot();
-  if (projectRoot) {
-    const aimDir = path.join(projectRoot, '.aim');
-    if (existsSync(aimDir)) {
-      return path.join(aimDir, filename);
-    }
-  }
-  
-  // Fallback to configured base directory
-  return path.join(baseMemoryPath, filename);
-}
-
-// We are storing our memory using entities, relations, and observations in a graph structure
 interface Entity {
+  id: string;
+  user_id: string;
+  context: string;
   name: string;
-  entityType: string;
-  observations: string[];
+  entity_type: string;
+  created_at: string;
+}
+
+interface Observation {
+  id: string;
+  entity_id: string;
+  content: string;
+  created_at: string;
 }
 
 interface Relation {
-  from: string;
-  to: string;
-  relationType: string;
+  id: string;
+  user_id: string;
+  context: string;
+  from_entity: string;
+  to_entity: string;
+  relation_type: string;
+  created_at: string;
 }
 
 interface KnowledgeGraph {
-  entities: Entity[];
+  entities: Array<Entity & { observations: string[] }>;
   relations: Relation[];
 }
 
-// The KnowledgeGraphManager class contains all operations to interact with the knowledge graph
-class KnowledgeGraphManager {
-  private async loadGraph(context?: string, location?: 'project' | 'global'): Promise<KnowledgeGraph> {
-    const filePath = getMemoryFilePath(context, location);
-    
-    try {
-      const data = await fs.readFile(filePath, "utf-8");
-      const lines = data.split("\n").filter(line => line.trim() !== "");
-      
-      if (lines.length === 0) {
-        return { entities: [], relations: [] };
-      }
-      
-      // Check first line for our file marker
-      const firstLine = JSON.parse(lines[0]!);
-      if (firstLine.type !== "_aim" || firstLine.source !== "mcp-knowledge-graph") {
-        throw new Error(`File ${filePath} does not contain required _aim safety marker. This file may not belong to the knowledge graph system. Expected first line: {"type":"_aim","source":"mcp-knowledge-graph"}`);
-      }
-      
-      // Process remaining lines (skip metadata)
-      return lines.slice(1).reduce((graph: KnowledgeGraph, line) => {
-        const item = JSON.parse(line);
-        if (item.type === "entity") graph.entities.push(item as Entity);
-        if (item.type === "relation") graph.relations.push(item as Relation);
-        return graph;
-      }, { entities: [], relations: [] });
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && (error as any).code === "ENOENT") {
-        // File doesn't exist - we'll create it with metadata on first save
-        return { entities: [], relations: [] };
-      }
-      throw error;
-    }
-  }
+// Database initialization
+async function initializeDatabase() {
+  try {
+    // Create users table
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT UNIQUE NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
 
-  private async saveGraph(graph: KnowledgeGraph, context?: string, location?: 'project' | 'global'): Promise<void> {
-    const filePath = getMemoryFilePath(context, location);
-    
-    // Write our simple file marker
-    
-    const lines = [
-      JSON.stringify(FILE_MARKER),
-      ...graph.entities.map(e => JSON.stringify({ type: "entity", ...e })),
-      ...graph.relations.map(r => JSON.stringify({ type: "relation", ...r })),
-    ];
-    
-    // Ensure directory exists
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-    
-    await fs.writeFile(filePath, lines.join("\n"));
-  }
+    // Create entities table
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS entities (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        context TEXT NOT NULL DEFAULT 'default',
+        name TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+        UNIQUE(user_id, context, name)
+      )
+    `);
 
-  async createEntities(entities: Entity[], context?: string, location?: 'project' | 'global'): Promise<Entity[]> {
-    const graph = await this.loadGraph(context, location);
-    const newEntities = entities.filter(e => !graph.entities.some(existingEntity => existingEntity.name === e.name));
-    graph.entities.push(...newEntities);
-    await this.saveGraph(graph, context, location);
-    return newEntities;
-  }
+    // Create observations table
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS observations (
+        id TEXT PRIMARY KEY,
+        entity_id TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE
+      )
+    `);
 
-  async createRelations(relations: Relation[], context?: string, location?: 'project' | 'global'): Promise<Relation[]> {
-    const graph = await this.loadGraph(context, location);
-    const newRelations = relations.filter(r => !graph.relations.some(existingRelation =>
-      existingRelation.from === r.from &&
-      existingRelation.to === r.to &&
-      existingRelation.relationType === r.relationType
-    ));
-    graph.relations.push(...newRelations);
-    await this.saveGraph(graph, context, location);
-    return newRelations;
-  }
+    // Create relations table
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS relations (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        context TEXT NOT NULL DEFAULT 'default',
+        from_entity TEXT NOT NULL,
+        to_entity TEXT NOT NULL,
+        relation_type TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+        UNIQUE(user_id, context, from_entity, to_entity, relation_type)
+      )
+    `);
 
-  async addObservations(observations: { entityName: string; contents: string[] }[], context?: string, location?: 'project' | 'global'): Promise<{ entityName: string; addedObservations: string[] }[]> {
-    const graph = await this.loadGraph(context, location);
-    const results = observations.map(o => {
-      const entity = graph.entities.find(e => e.name === o.entityName);
-      if (!entity) {
-        throw new Error(`Entity with name ${o.entityName} not found`);
-      }
-      const newObservations = o.contents.filter(content => !entity.observations.includes(content));
-      entity.observations.push(...newObservations);
-      return { entityName: o.entityName, addedObservations: newObservations };
-    });
-    await this.saveGraph(graph, context, location);
-    return results;
-  }
+    // Create indexes for better performance
+    await db.execute(`CREATE INDEX IF NOT EXISTS idx_entities_user_context ON entities (user_id, context)`);
+    await db.execute(`CREATE INDEX IF NOT EXISTS idx_observations_entity ON observations (entity_id)`);
+    await db.execute(`CREATE INDEX IF NOT EXISTS idx_relations_user_context ON relations (user_id, context)`);
 
-  async deleteEntities(entityNames: string[], context?: string, location?: 'project' | 'global'): Promise<void> {
-    const graph = await this.loadGraph(context, location);
-    graph.entities = graph.entities.filter(e => !entityNames.includes(e.name));
-    graph.relations = graph.relations.filter(r => !entityNames.includes(r.from) && !entityNames.includes(r.to));
-    await this.saveGraph(graph, context, location);
-  }
-
-  async deleteObservations(deletions: { entityName: string; observations: string[] }[], context?: string, location?: 'project' | 'global'): Promise<void> {
-    const graph = await this.loadGraph(context, location);
-    deletions.forEach(d => {
-      const entity = graph.entities.find(e => e.name === d.entityName);
-      if (entity) {
-        entity.observations = entity.observations.filter(o => !d.observations.includes(o));
-      }
-    });
-    await this.saveGraph(graph, context, location);
-  }
-
-  async deleteRelations(relations: Relation[], context?: string, location?: 'project' | 'global'): Promise<void> {
-    const graph = await this.loadGraph(context, location);
-    graph.relations = graph.relations.filter(r => !relations.some(delRelation =>
-      r.from === delRelation.from &&
-      r.to === delRelation.to &&
-      r.relationType === delRelation.relationType
-    ));
-    await this.saveGraph(graph, context, location);
-  }
-
-  async readGraph(context?: string, location?: 'project' | 'global'): Promise<KnowledgeGraph> {
-    return this.loadGraph(context, location);
-  }
-
-  // Very basic search function
-  async searchNodes(query: string, context?: string, location?: 'project' | 'global'): Promise<KnowledgeGraph> {
-    const graph = await this.loadGraph(context, location);
-
-    // Filter entities
-    const filteredEntities = graph.entities.filter(e =>
-      e.name.toLowerCase().includes(query.toLowerCase()) ||
-      e.entityType.toLowerCase().includes(query.toLowerCase()) ||
-      e.observations.some(o => o.toLowerCase().includes(query.toLowerCase()))
-    );
-
-    // Create a Set of filtered entity names for quick lookup
-    const filteredEntityNames = new Set(filteredEntities.map(e => e.name));
-
-    // Filter relations to only include those between filtered entities
-    const filteredRelations = graph.relations.filter(r =>
-      filteredEntityNames.has(r.from) && filteredEntityNames.has(r.to)
-    );
-
-    const filteredGraph: KnowledgeGraph = {
-      entities: filteredEntities,
-      relations: filteredRelations,
-    };
-
-    return filteredGraph;
-  }
-
-  async openNodes(names: string[], context?: string, location?: 'project' | 'global'): Promise<KnowledgeGraph> {
-    const graph = await this.loadGraph(context, location);
-
-    // Filter entities
-    const filteredEntities = graph.entities.filter(e => names.includes(e.name));
-
-    // Create a Set of filtered entity names for quick lookup
-    const filteredEntityNames = new Set(filteredEntities.map(e => e.name));
-
-    // Filter relations to only include those between filtered entities
-    const filteredRelations = graph.relations.filter(r =>
-      filteredEntityNames.has(r.from) && filteredEntityNames.has(r.to)
-    );
-
-    const filteredGraph: KnowledgeGraph = {
-      entities: filteredEntities,
-      relations: filteredRelations,
-    };
-
-    return filteredGraph;
-  }
-
-  async listDatabases(): Promise<{ project_databases: string[], global_databases: string[], current_location: string }> {
-    const result = {
-      project_databases: [] as string[],
-      global_databases: [] as string[],
-      current_location: ""
-    };
-
-    // Check project-local .aim directory
-    const projectRoot = findProjectRoot();
-    if (projectRoot) {
-      const aimDir = path.join(projectRoot, '.aim');
-      if (existsSync(aimDir)) {
-        result.current_location = "project (.aim directory detected)";
-        try {
-          const files = await fs.readdir(aimDir);
-          result.project_databases = files
-            .filter(file => file.endsWith('.jsonl'))
-            .map(file => file === 'memory.jsonl' ? 'default' : file.replace('memory-', '').replace('.jsonl', ''))
-            .sort();
-        } catch (error) {
-          // Directory exists but can't read - ignore
-        }
-      } else {
-        result.current_location = "global (no .aim directory in project)";
-      }
-    } else {
-      result.current_location = "global (no project detected)";
-    }
-
-    // Check global directory
-    try {
-      const files = await fs.readdir(baseMemoryPath);
-      result.global_databases = files
-        .filter(file => file.endsWith('.jsonl'))
-        .map(file => file === 'memory.jsonl' ? 'default' : file.replace('memory-', '').replace('.jsonl', ''))
-        .sort();
-    } catch (error) {
-      // Directory doesn't exist or can't read
-      result.global_databases = [];
-    }
-
-    return result;
+    console.error('Database initialized successfully');
+  } catch (error) {
+    console.error('Failed to initialize database:', error);
+    process.exit(1);
   }
 }
 
-const knowledgeGraphManager = new KnowledgeGraphManager();
+// Utility function to generate UUIDs
+function generateId(): string {
+  return 'id_' + Math.random().toString(36).substr(2, 9) + Date.now().toString(36);
+}
 
+// Knowledge Graph Manager class
+class KnowledgeGraphManager {
+  private db: Client;
 
-// The server instance and tools exposed to AI models
+  constructor(database: Client) {
+    this.db = database;
+  }
+
+  async createUser(username: string): Promise<User> {
+    const id = generateId();
+    const result = await this.db.execute({
+      sql: 'INSERT INTO users (id, username) VALUES (?, ?)',
+      args: [id, username]
+    });
+    
+    const user = await this.db.execute({
+      sql: 'SELECT * FROM users WHERE id = ?',
+      args: [id]
+    });
+    
+    return user.rows[0] as any;
+  }
+
+  async getUser(userId: string): Promise<User | null> {
+    const result = await this.db.execute({
+      sql: 'SELECT * FROM users WHERE id = ?',
+      args: [userId]
+    });
+    
+    return result.rows[0] as any || null;
+  }
+
+  async listUsers(): Promise<User[]> {
+    const result = await this.db.execute('SELECT * FROM users ORDER BY created_at DESC');
+    return result.rows as any[];
+  }
+
+  async createEntities(userId: string, entities: Array<{name: string, entityType: string, observations: string[]}>, context: string = 'default'): Promise<Array<{name: string, entityType: string, observations: string[]}>> {
+    const newEntities = [];
+    
+    for (const entity of entities) {
+      try {
+        const entityId = generateId();
+        
+        // Insert entity
+        await this.db.execute({
+          sql: 'INSERT INTO entities (id, user_id, context, name, entity_type) VALUES (?, ?, ?, ?, ?)',
+          args: [entityId, userId, context, entity.name, entity.entityType]
+        });
+
+        // Insert observations
+        for (const observation of entity.observations) {
+          const obsId = generateId();
+          await this.db.execute({
+            sql: 'INSERT INTO observations (id, entity_id, content) VALUES (?, ?, ?)',
+            args: [obsId, entityId, observation]
+          });
+        }
+
+        newEntities.push(entity);
+      } catch (error: any) {
+        // Skip if entity already exists (UNIQUE constraint violation)
+        if (!error.message?.includes('UNIQUE constraint failed')) {
+          throw error;
+        }
+      }
+    }
+
+    return newEntities;
+  }
+
+  async createRelations(userId: string, relations: Array<{from: string, to: string, relationType: string}>, context: string = 'default'): Promise<Array<{from: string, to: string, relationType: string}>> {
+    const newRelations = [];
+    
+    for (const relation of relations) {
+      try {
+        const relationId = generateId();
+        
+        await this.db.execute({
+          sql: 'INSERT INTO relations (id, user_id, context, from_entity, to_entity, relation_type) VALUES (?, ?, ?, ?, ?, ?)',
+          args: [relationId, userId, context, relation.from, relation.to, relation.relationType]
+        });
+
+        newRelations.push(relation);
+      } catch (error: any) {
+        // Skip if relation already exists (UNIQUE constraint violation)
+        if (!error.message?.includes('UNIQUE constraint failed')) {
+          throw error;
+        }
+      }
+    }
+
+    return newRelations;
+  }
+
+  async addObservations(userId: string, observations: Array<{entityName: string, contents: string[]}>, context: string = 'default'): Promise<Array<{entityName: string, addedObservations: string[]}>> {
+    const results = [];
+    
+    for (const obs of observations) {
+      // Find the entity
+      const entityResult = await this.db.execute({
+        sql: 'SELECT id FROM entities WHERE user_id = ? AND context = ? AND name = ?',
+        args: [userId, context, obs.entityName]
+      });
+
+      if (entityResult.rows.length === 0) {
+        throw new Error(`Entity with name ${obs.entityName} not found`);
+      }
+
+      const entityId = entityResult.rows[0]?.id as string;
+      const addedObservations = [];
+
+      // Check which observations are new
+      for (const content of obs.contents) {
+        const existingObs = await this.db.execute({
+          sql: 'SELECT id FROM observations WHERE entity_id = ? AND content = ?',
+          args: [entityId, content]
+        });
+
+        if (existingObs.rows.length === 0) {
+          const obsId = generateId();
+          await this.db.execute({
+            sql: 'INSERT INTO observations (id, entity_id, content) VALUES (?, ?, ?)',
+            args: [obsId, entityId, content]
+          });
+          addedObservations.push(content);
+        }
+      }
+
+      results.push({ entityName: obs.entityName, addedObservations });
+    }
+
+    return results;
+  }
+
+  async deleteEntities(userId: string, entityNames: string[], context: string = 'default'): Promise<void> {
+    for (const name of entityNames) {
+      await this.db.execute({
+        sql: 'DELETE FROM entities WHERE user_id = ? AND context = ? AND name = ?',
+        args: [userId, context, name]
+      });
+    }
+  }
+
+  async deleteObservations(userId: string, deletions: Array<{entityName: string, observations: string[]}>, context: string = 'default'): Promise<void> {
+    for (const deletion of deletions) {
+      const entityResult = await this.db.execute({
+        sql: 'SELECT id FROM entities WHERE user_id = ? AND context = ? AND name = ?',
+        args: [userId, context, deletion.entityName]
+      });
+
+      if (entityResult.rows.length > 0) {
+        const entityId = entityResult.rows[0]?.id as string;
+        
+        for (const observation of deletion.observations) {
+          await this.db.execute({
+            sql: 'DELETE FROM observations WHERE entity_id = ? AND content = ?',
+            args: [entityId, observation]
+          });
+        }
+      }
+    }
+  }
+
+  async deleteRelations(userId: string, relations: Array<{from: string, to: string, relationType: string}>, context: string = 'default'): Promise<void> {
+    for (const relation of relations) {
+      await this.db.execute({
+        sql: 'DELETE FROM relations WHERE user_id = ? AND context = ? AND from_entity = ? AND to_entity = ? AND relation_type = ?',
+        args: [userId, context, relation.from, relation.to, relation.relationType]
+      });
+    }
+  }
+
+  async readGraph(userId: string, context: string = 'default'): Promise<KnowledgeGraph> {
+    // Get entities with their observations
+    const entitiesResult = await this.db.execute({
+      sql: `
+        SELECT e.*, GROUP_CONCAT(o.content, '|||') as observations
+        FROM entities e
+        LEFT JOIN observations o ON e.id = o.entity_id
+        WHERE e.user_id = ? AND e.context = ?
+        GROUP BY e.id
+        ORDER BY e.created_at
+      `,
+      args: [userId, context]
+    });
+
+    const entities = entitiesResult.rows.map((row: any) => ({
+      id: row.id,
+      user_id: row.user_id,
+      context: row.context,
+      name: row.name,
+      entity_type: row.entity_type,
+      created_at: row.created_at,
+      observations: row.observations ? row.observations.split('|||').filter((obs: string) => obs.trim()) : []
+    }));
+
+    // Get relations
+    const relationsResult = await this.db.execute({
+      sql: 'SELECT * FROM relations WHERE user_id = ? AND context = ? ORDER BY created_at',
+      args: [userId, context]
+    });
+
+    const relations = relationsResult.rows as any[];
+
+    return { entities, relations };
+  }
+
+  async searchNodes(userId: string, query: string, context: string = 'default'): Promise<KnowledgeGraph> {
+    const searchTerm = `%${query.toLowerCase()}%`;
+    
+    // Search entities and observations
+    const entitiesResult = await this.db.execute({
+      sql: `
+        SELECT DISTINCT e.*, GROUP_CONCAT(o.content, '|||') as observations
+        FROM entities e
+        LEFT JOIN observations o ON e.id = o.entity_id
+        WHERE e.user_id = ? AND e.context = ? AND (
+          LOWER(e.name) LIKE ? OR 
+          LOWER(e.entity_type) LIKE ? OR
+          EXISTS (
+            SELECT 1 FROM observations o2 
+            WHERE o2.entity_id = e.id AND LOWER(o2.content) LIKE ?
+          )
+        )
+        GROUP BY e.id
+        ORDER BY e.created_at
+      `,
+      args: [userId, context, searchTerm, searchTerm, searchTerm]
+    });
+
+    const entities = entitiesResult.rows.map((row: any) => ({
+      id: row.id,
+      user_id: row.user_id,
+      context: row.context,
+      name: row.name,
+      entity_type: row.entity_type,
+      created_at: row.created_at,
+      observations: row.observations ? row.observations.split('|||').filter((obs: string) => obs.trim()) : []
+    }));
+
+    // Get relations between found entities
+    const entityNames = entities.map(e => e.name);
+    if (entityNames.length === 0) {
+      return { entities: [], relations: [] };
+    }
+
+    const placeholders = entityNames.map(() => '?').join(',');
+    const relationsResult = await this.db.execute({
+      sql: `SELECT * FROM relations WHERE user_id = ? AND context = ? AND from_entity IN (${placeholders}) AND to_entity IN (${placeholders}) ORDER BY created_at`,
+      args: [userId, context, ...entityNames, ...entityNames]
+    });
+
+    const relations = relationsResult.rows as any[];
+
+    return { entities, relations };
+  }
+
+  async openNodes(userId: string, names: string[], context: string = 'default'): Promise<KnowledgeGraph> {
+    if (names.length === 0) {
+      return { entities: [], relations: [] };
+    }
+
+    const placeholders = names.map(() => '?').join(',');
+    
+    // Get specific entities with their observations
+    const entitiesResult = await this.db.execute({
+      sql: `
+        SELECT e.*, GROUP_CONCAT(o.content, '|||') as observations
+        FROM entities e
+        LEFT JOIN observations o ON e.id = o.entity_id
+        WHERE e.user_id = ? AND e.context = ? AND e.name IN (${placeholders})
+        GROUP BY e.id
+        ORDER BY e.created_at
+      `,
+      args: [userId, context, ...names]
+    });
+
+    const entities = entitiesResult.rows.map((row: any) => ({
+      id: row.id,
+      user_id: row.user_id,
+      context: row.context,
+      name: row.name,
+      entity_type: row.entity_type,
+      created_at: row.created_at,
+      observations: row.observations ? row.observations.split('|||').filter((obs: string) => obs.trim()) : []
+    }));
+
+    // Get relations between these entities
+    const relationsResult = await this.db.execute({
+      sql: `SELECT * FROM relations WHERE user_id = ? AND context = ? AND from_entity IN (${placeholders}) AND to_entity IN (${placeholders}) ORDER BY created_at`,
+      args: [userId, context, ...names, ...names]
+    });
+
+    const relations = relationsResult.rows as any[];
+
+    return { entities, relations };
+  }
+
+  async listContexts(userId: string): Promise<string[]> {
+    const result = await this.db.execute({
+      sql: 'SELECT DISTINCT context FROM entities WHERE user_id = ? ORDER BY context',
+      args: [userId]
+    });
+    
+    return result.rows.map((row: any) => row.context);
+  }
+}
+
+// Initialize the knowledge graph manager
+const knowledgeGraphManager = new KnowledgeGraphManager(db);
+
+// User Management REST API
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+// Middleware to check API secret
+const checkApiSecret = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const providedSecret = req.headers['x-api-secret'] || req.body.secret || req.query.secret;
+  if (providedSecret !== USER_API_SECRET) {
+    return res.status(401).json({ error: 'Invalid API secret' });
+  }
+  next();
+};
+
+// Create a new user
+app.post('/users', checkApiSecret, async (req, res) => {
+  try {
+    const { username } = req.body;
+    if (!username) {
+      return res.status(400).json({ error: 'Username is required' });
+    }
+    
+    const user = await knowledgeGraphManager.createUser(username);
+    res.json({ success: true, user });
+  } catch (error: any) {
+    if (error.message?.includes('UNIQUE constraint failed')) {
+      res.status(409).json({ error: 'Username already exists' });
+    } else {
+      res.status(500).json({ error: error.message });
+    }
+  }
+});
+
+// List all users
+app.get('/users', checkApiSecret, async (req, res) => {
+  try {
+    const users = await knowledgeGraphManager.listUsers();
+    res.json({ success: true, users });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Get a specific user
+app.get('/users/:userId', checkApiSecret, async (req, res) => {
+  try {
+    const user = await knowledgeGraphManager.getUser(req.params.userId!);
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    res.json({ success: true, user });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Health check endpoint
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// MCP Server setup
 const server = new Server({
   name: "mcp-knowledge-graph",
-  version: "1.0.1",
-},    {
-    capabilities: {
-      tools: {},
-    },
-  },);
+  version: "2.0.0",
+}, {
+  capabilities: {
+    tools: {},
+  },
+});
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   return {
     tools: [
       {
         name: "aim_create_entities",
-        description: `Create multiple new entities in the knowledge graph.
+        description: `Create multiple new entities in the knowledge graph for a specific user.
 
-DATABASE SELECTION: By default, all memories are stored in the master database. Use the 'context' parameter to organize information into separate knowledge graphs for different areas of life or work.
+IMPORTANT: This tool now requires a user_id parameter to identify which user's knowledge graph to modify.
 
-STORAGE LOCATION: Files are stored in the user's configured directory, or project-local .aim directory if one exists. Each database creates its own file (e.g., memory-work.jsonl, memory-personal.jsonl).
+CONTEXT SYSTEM: Use the 'context' parameter to organize information into separate knowledge graphs:
+- 'default' (or omit): General information
+- 'work': Professional/work-related information  
+- 'personal': Private/personal information
+- 'health': Medical/health information
+- Any other descriptive name: Creates new context automatically
 
-LOCATION OVERRIDE: Use the 'location' parameter to force storage in a specific location:
-- 'project': Always use project-local .aim directory (creates if needed)
-- 'global': Always use global configured directory
-- Leave blank: Auto-detect (project if .aim exists, otherwise global)
-
-WHEN TO USE DATABASES:
-- Any descriptive name: 'work', 'personal', 'health', 'research', 'basket-weaving', 'book-club', etc.
-- New databases are created automatically - no setup required
-- IMPORTANT: Use consistent, simple names - prefer 'work' over 'work-stuff' or 'job-related'
-- Common examples: 'work' (professional), 'personal' (private), 'health' (medical), 'research' (academic)  
-- Leave blank: General information or when unsure (uses master database)
+USER ISOLATION: Each user has completely separate knowledge graphs. Data is never shared between users.
 
 EXAMPLES:
-- Master database (default): aim_create_entities({entities: [{name: "John", entityType: "person", observations: ["Met at conference"]}]})
-- Work database: aim_create_entities({context: "work", entities: [{name: "Q4_Project", entityType: "project", observations: ["Due December 2024"]}]})
-- Master database in global location: aim_create_entities({location: "global", entities: [{name: "John", entityType: "person", observations: ["Met at conference"]}]})
-- Work database in project location: aim_create_entities({context: "work", location: "project", entities: [{name: "Q4_Project", entityType: "project", observations: ["Due December 2024"]}]})`,
+- Default context: aim_create_entities({user_id: "user123", entities: [{name: "John", entityType: "person", observations: ["Met at conference"]}]})
+- Work context: aim_create_entities({user_id: "user123", context: "work", entities: [{name: "Q4_Project", entityType: "project", observations: ["Due December 2024"]}]})`,
         inputSchema: {
           type: "object",
           properties: {
+            user_id: {
+              type: "string",
+              description: "Required. The ID of the user whose knowledge graph to modify."
+            },
             context: {
               type: "string",
-              description: "Optional memory context. Defaults to master database if not specified. Use any descriptive name ('work', 'personal', 'health', 'basket-weaving', etc.) - new contexts created automatically."
-            },
-            location: {
-              type: "string",
-              enum: ["project", "global"],
-              description: "Optional storage location override. 'project' forces project-local .aim directory, 'global' forces global directory. If not specified, uses automatic detection."
+              description: "Optional context/database name. Defaults to 'default'. Use descriptive names like 'work', 'personal', 'health', etc."
             },
             entities: {
               type: "array",
@@ -404,296 +574,247 @@ EXAMPLES:
               },
             },
           },
-          required: ["entities"],
+          required: ["user_id", "entities"],
         },
       },
       {
         name: "aim_create_relations",
-        description: `Create multiple new relations between entities in the knowledge graph. Relations should be in active voice.
+        description: `Create relationships between entities in the knowledge graph for a specific user.
 
-DATABASE SELECTION: Relations are created within the specified database's knowledge graph. Entities must exist in the same database.
+IMPORTANT: This tool now requires a user_id parameter to identify which user's knowledge graph to modify.
 
-LOCATION OVERRIDE: Use the 'location' parameter to force storage in 'project' (.aim directory) or 'global' (configured directory). Leave blank for auto-detection.
+CONTEXT SYSTEM: Relations are stored within specific contexts. Entities must exist in the same context.
 
 EXAMPLES:
-- Master database (default): aim_create_relations({relations: [{from: "John", to: "TechConf2024", relationType: "attended"}]})
-- Work database: aim_create_relations({context: "work", relations: [{from: "Alice", to: "Q4_Project", relationType: "manages"}]})
-- Master database in global location: aim_create_relations({location: "global", relations: [{from: "John", to: "TechConf2024", relationType: "attended"}]})
-- Personal database in project location: aim_create_relations({context: "personal", location: "project", relations: [{from: "Mom", to: "Gardening", relationType: "enjoys"}]})`,
+- Default context: aim_create_relations({user_id: "user123", relations: [{from: "John", to: "Company_X", relationType: "works_at"}]})
+- Work context: aim_create_relations({user_id: "user123", context: "work", relations: [{from: "Project_A", to: "Team_Alpha", relationType: "assigned_to"}]})`,
         inputSchema: {
           type: "object",
           properties: {
+            user_id: {
+              type: "string",
+              description: "Required. The ID of the user whose knowledge graph to modify."
+            },
             context: {
               type: "string",
-              description: "Optional memory context. Relations will be created in the specified context's knowledge graph."
-            },
-            location: {
-              type: "string",
-              enum: ["project", "global"],
-              description: "Optional storage location override. 'project' forces project-local .aim directory, 'global' forces global directory. If not specified, uses automatic detection."
+              description: "Optional context/database name. Defaults to 'default'."
             },
             relations: {
               type: "array",
               items: {
                 type: "object",
                 properties: {
-                  from: { type: "string", description: "The name of the entity where the relation starts" },
-                  to: { type: "string", description: "The name of the entity where the relation ends" },
-                  relationType: { type: "string", description: "The type of the relation" },
+                  from: { type: "string", description: "The name of the source entity" },
+                  to: { type: "string", description: "The name of the target entity" },
+                  relationType: { type: "string", description: "The type of relationship" },
                 },
                 required: ["from", "to", "relationType"],
               },
             },
           },
-          required: ["relations"],
+          required: ["user_id", "relations"],
         },
       },
       {
         name: "aim_add_observations",
-        description: `Add new observations to existing entities in the knowledge graph.
+        description: `Add new observations to existing entities in the knowledge graph for a specific user.
 
-DATABASE SELECTION: Observations are added to entities within the specified database's knowledge graph.
-
-LOCATION OVERRIDE: Use the 'location' parameter to force storage in 'project' (.aim directory) or 'global' (configured directory). Leave blank for auto-detection.
+IMPORTANT: This tool now requires a user_id parameter to identify which user's knowledge graph to modify.
 
 EXAMPLES:
-- Master database (default): aim_add_observations({observations: [{entityName: "John", contents: ["Lives in Seattle", "Works in tech"]}]})
-- Work database: aim_add_observations({context: "work", observations: [{entityName: "Q4_Project", contents: ["Behind schedule", "Need more resources"]}]})
-- Master database in global location: aim_add_observations({location: "global", observations: [{entityName: "John", contents: ["Lives in Seattle", "Works in tech"]}]})
-- Health database in project location: aim_add_observations({context: "health", location: "project", observations: [{entityName: "Daily_Routine", contents: ["30min morning walk", "8 glasses water"]}]})`,
+- aim_add_observations({user_id: "user123", observations: [{entityName: "John", contents: ["Likes coffee", "Speaks French"]}]})`,
         inputSchema: {
           type: "object",
           properties: {
+            user_id: {
+              type: "string",
+              description: "Required. The ID of the user whose knowledge graph to modify."
+            },
             context: {
               type: "string",
-              description: "Optional memory context. Observations will be added to entities in the specified context's knowledge graph."
-            },
-            location: {
-              type: "string",
-              enum: ["project", "global"],
-              description: "Optional storage location override. 'project' forces project-local .aim directory, 'global' forces global directory. If not specified, uses automatic detection."
+              description: "Optional context/database name. Defaults to 'default'."
             },
             observations: {
               type: "array",
               items: {
                 type: "object",
                 properties: {
-                  entityName: { type: "string", description: "The name of the entity to add the observations to" },
+                  entityName: { type: "string", description: "The name of the entity to add observations to" },
                   contents: {
                     type: "array",
                     items: { type: "string" },
-                    description: "An array of observation contents to add"
+                    description: "An array of new observation contents"
                   },
                 },
                 required: ["entityName", "contents"],
               },
             },
           },
-          required: ["observations"],
+          required: ["user_id", "observations"],
         },
       },
       {
         name: "aim_delete_entities",
-        description: `Delete multiple entities and their associated relations from the knowledge graph.
+        description: `Delete entities and their associated data from the knowledge graph for a specific user.
 
-DATABASE SELECTION: Entities are deleted from the specified database's knowledge graph.
-
-LOCATION OVERRIDE: Use the 'location' parameter to force deletion from 'project' (.aim directory) or 'global' (configured directory). Leave blank for auto-detection.
-
-EXAMPLES:
-- Master database (default): aim_delete_entities({entityNames: ["OldProject"]})
-- Work database: aim_delete_entities({context: "work", entityNames: ["CompletedTask", "CancelledMeeting"]})
-- Master database in global location: aim_delete_entities({location: "global", entityNames: ["OldProject"]})
-- Personal database in project location: aim_delete_entities({context: "personal", location: "project", entityNames: ["ExpiredReminder"]})`,
+IMPORTANT: This tool now requires a user_id parameter to identify which user's knowledge graph to modify.`,
         inputSchema: {
           type: "object",
           properties: {
+            user_id: {
+              type: "string",
+              description: "Required. The ID of the user whose knowledge graph to modify."
+            },
             context: {
               type: "string",
-              description: "Optional memory context. Entities will be deleted from the specified context's knowledge graph."
-            },
-            location: {
-              type: "string",
-              enum: ["project", "global"],
-              description: "Optional storage location override. 'project' forces project-local .aim directory, 'global' forces global directory. If not specified, uses automatic detection."
+              description: "Optional context/database name. Defaults to 'default'."
             },
             entityNames: {
               type: "array",
               items: { type: "string" },
-              description: "An array of entity names to delete"
+              description: "An array of entity names to delete",
             },
           },
-          required: ["entityNames"],
+          required: ["user_id", "entityNames"],
         },
       },
       {
         name: "aim_delete_observations",
-        description: `Delete specific observations from entities in the knowledge graph.
+        description: `Delete specific observations from entities in the knowledge graph for a specific user.
 
-DATABASE SELECTION: Observations are deleted from entities within the specified database's knowledge graph.
-
-LOCATION OVERRIDE: Use the 'location' parameter to force deletion from 'project' (.aim directory) or 'global' (configured directory). Leave blank for auto-detection.
-
-EXAMPLES:
-- Master database (default): aim_delete_observations({deletions: [{entityName: "John", observations: ["Outdated info"]}]})
-- Work database: aim_delete_observations({context: "work", deletions: [{entityName: "Project", observations: ["Old deadline"]}]})
-- Master database in global location: aim_delete_observations({location: "global", deletions: [{entityName: "John", observations: ["Outdated info"]}]})
-- Health database in project location: aim_delete_observations({context: "health", location: "project", deletions: [{entityName: "Exercise", observations: ["Injured knee"]}]})`,
+IMPORTANT: This tool now requires a user_id parameter to identify which user's knowledge graph to modify.`,
         inputSchema: {
           type: "object",
           properties: {
+            user_id: {
+              type: "string",
+              description: "Required. The ID of the user whose knowledge graph to modify."
+            },
             context: {
               type: "string",
-              description: "Optional memory context. Observations will be deleted from entities in the specified context's knowledge graph."
-            },
-            location: {
-              type: "string",
-              enum: ["project", "global"],
-              description: "Optional storage location override. 'project' forces project-local .aim directory, 'global' forces global directory. If not specified, uses automatic detection."
+              description: "Optional context/database name. Defaults to 'default'."
             },
             deletions: {
               type: "array",
               items: {
                 type: "object",
                 properties: {
-                  entityName: { type: "string", description: "The name of the entity containing the observations" },
+                  entityName: { type: "string", description: "The name of the entity" },
                   observations: {
                     type: "array",
                     items: { type: "string" },
-                    description: "An array of observations to delete"
+                    description: "An array of observation contents to delete"
                   },
                 },
                 required: ["entityName", "observations"],
               },
             },
           },
-          required: ["deletions"],
+          required: ["user_id", "deletions"],
         },
       },
       {
         name: "aim_delete_relations",
-        description: `Delete multiple relations from the knowledge graph.
+        description: `Delete specific relations from the knowledge graph for a specific user.
 
-DATABASE SELECTION: Relations are deleted from the specified database's knowledge graph.
-
-LOCATION OVERRIDE: Use the 'location' parameter to force deletion from 'project' (.aim directory) or 'global' (configured directory). Leave blank for auto-detection.
-
-EXAMPLES:
-- Master database (default): aim_delete_relations({relations: [{from: "John", to: "OldCompany", relationType: "worked_at"}]})
-- Work database: aim_delete_relations({context: "work", relations: [{from: "Alice", to: "CancelledProject", relationType: "manages"}]})
-- Master database in global location: aim_delete_relations({location: "global", relations: [{from: "John", to: "OldCompany", relationType: "worked_at"}]})
-- Personal database in project location: aim_delete_relations({context: "personal", location: "project", relations: [{from: "Me", to: "OldHobby", relationType: "enjoys"}]})`,
+IMPORTANT: This tool now requires a user_id parameter to identify which user's knowledge graph to modify.`,
         inputSchema: {
           type: "object",
           properties: {
+            user_id: {
+              type: "string",
+              description: "Required. The ID of the user whose knowledge graph to modify."
+            },
             context: {
               type: "string",
-              description: "Optional memory context. Relations will be deleted from the specified context's knowledge graph."
-            },
-            location: {
-              type: "string",
-              enum: ["project", "global"],
-              description: "Optional storage location override. 'project' forces project-local .aim directory, 'global' forces global directory. If not specified, uses automatic detection."
+              description: "Optional context/database name. Defaults to 'default'."
             },
             relations: {
               type: "array",
               items: {
                 type: "object",
                 properties: {
-                  from: { type: "string", description: "The name of the entity where the relation starts" },
-                  to: { type: "string", description: "The name of the entity where the relation ends" },
-                  relationType: { type: "string", description: "The type of the relation" },
+                  from: { type: "string", description: "The name of the source entity" },
+                  to: { type: "string", description: "The name of the target entity" },
+                  relationType: { type: "string", description: "The type of relationship" },
                 },
                 required: ["from", "to", "relationType"],
               },
-              description: "An array of relations to delete"
             },
           },
-          required: ["relations"],
+          required: ["user_id", "relations"],
         },
       },
       {
         name: "aim_read_graph",
-        description: `Read the entire knowledge graph.
+        description: `Read the entire knowledge graph for a specific user and context.
 
-DATABASE SELECTION: Reads from the specified database or master database if no database is specified.
-
-LOCATION OVERRIDE: Use the 'location' parameter to force reading from 'project' (.aim directory) or 'global' (configured directory). Leave blank for auto-detection.
+IMPORTANT: This tool now requires a user_id parameter to identify which user's knowledge graph to read.
 
 EXAMPLES:
-- Master database (default): aim_read_graph({})
-- Work database: aim_read_graph({context: "work"})
-- Master database in global location: aim_read_graph({location: "global"})
-- Personal database in project location: aim_read_graph({context: "personal", location: "project"})`,
+- Read default context: aim_read_graph({user_id: "user123"})
+- Read work context: aim_read_graph({user_id: "user123", context: "work"})`,
         inputSchema: {
           type: "object",
           properties: {
+            user_id: {
+              type: "string",
+              description: "Required. The ID of the user whose knowledge graph to read."
+            },
             context: {
               type: "string",
-              description: "Optional memory context. Reads from the specified context's knowledge graph or master database if not specified."
+              description: "Optional context/database name. Defaults to 'default'."
             },
-            location: {
-              type: "string",
-              enum: ["project", "global"],
-              description: "Optional storage location override. 'project' forces project-local .aim directory, 'global' forces global directory. If not specified, uses automatic detection."
-            }
           },
+          required: ["user_id"],
         },
       },
       {
         name: "aim_search_nodes",
-        description: `Search for nodes in the knowledge graph based on a query.
+        description: `Search for entities and relations in the knowledge graph for a specific user.
 
-DATABASE SELECTION: Searches within the specified database or master database if no database is specified.
-
-LOCATION OVERRIDE: Use the 'location' parameter to force searching in 'project' (.aim directory) or 'global' (configured directory). Leave blank for auto-detection.
+IMPORTANT: This tool now requires a user_id parameter to identify which user's knowledge graph to search.
 
 EXAMPLES:
-- Master database (default): aim_search_nodes({query: "John"})
-- Work database: aim_search_nodes({context: "work", query: "project"})
-- Master database in global location: aim_search_nodes({location: "global", query: "John"})
-- Personal database in project location: aim_search_nodes({context: "personal", location: "project", query: "family"})`,
+- Search in default context: aim_search_nodes({user_id: "user123", query: "project"})
+- Search in work context: aim_search_nodes({user_id: "user123", context: "work", query: "meeting"})`,
         inputSchema: {
           type: "object",
           properties: {
+            user_id: {
+              type: "string",
+              description: "Required. The ID of the user whose knowledge graph to search."
+            },
             context: {
               type: "string",
-              description: "Optional memory context. Searches within the specified context's knowledge graph or master database if not specified."
+              description: "Optional context/database name. Defaults to 'default'."
             },
-            location: {
+            query: {
               type: "string",
-              enum: ["project", "global"],
-              description: "Optional storage location override. 'project' forces project-local .aim directory, 'global' forces global directory. If not specified, uses automatic detection."
+              description: "Search query to find matching entities and relations",
             },
-            query: { type: "string", description: "The search query to match against entity names, types, and observation content" },
           },
-          required: ["query"],
+          required: ["user_id", "query"],
         },
       },
       {
         name: "aim_open_nodes",
-        description: `Open specific nodes in the knowledge graph by their names.
+        description: `Retrieve specific entities by name from the knowledge graph for a specific user.
 
-DATABASE SELECTION: Retrieves entities from the specified database or master database if no database is specified.
-
-LOCATION OVERRIDE: Use the 'location' parameter to force retrieval from 'project' (.aim directory) or 'global' (configured directory). Leave blank for auto-detection.
+IMPORTANT: This tool now requires a user_id parameter to identify which user's knowledge graph to query.
 
 EXAMPLES:
-- Master database (default): aim_open_nodes({names: ["John", "TechConf2024"]})
-- Work database: aim_open_nodes({context: "work", names: ["Q4_Project", "Alice"]})
-- Master database in global location: aim_open_nodes({location: "global", names: ["John", "TechConf2024"]})
-- Personal database in project location: aim_open_nodes({context: "personal", location: "project", names: ["Mom", "Birthday_Plans"]})`,
+- Open entities in default context: aim_open_nodes({user_id: "user123", names: ["John", "Company_X"]})`,
         inputSchema: {
           type: "object",
           properties: {
+            user_id: {
+              type: "string",
+              description: "Required. The ID of the user whose knowledge graph to query."
+            },
             context: {
               type: "string",
-              description: "Optional memory context. Retrieves entities from the specified context's knowledge graph or master database if not specified."
-            },
-            location: {
-              type: "string",
-              enum: ["project", "global"],
-              description: "Optional storage location override. 'project' forces project-local .aim directory, 'global' forces global directory. If not specified, uses automatic detection."
+              description: "Optional context/database name. Defaults to 'default'."
             },
             names: {
               type: "array",
@@ -701,20 +822,26 @@ EXAMPLES:
               description: "An array of entity names to retrieve",
             },
           },
-          required: ["names"],
+          required: ["user_id", "names"],
         },
       },
       {
-        name: "aim_list_databases",
-        description: `List all available memory databases in both project and global locations.
+        name: "aim_list_contexts",
+        description: `List all available contexts/databases for a specific user.
 
-DISCOVERY: Shows which databases exist, where they're stored, and which location is currently active.
+IMPORTANT: This tool now requires a user_id parameter to identify which user's contexts to list.
 
 EXAMPLES:
-- aim_list_databases() - Shows all available databases and current storage location`,
+- aim_list_contexts({user_id: "user123"})`,
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: {
+            user_id: {
+              type: "string",
+              description: "Required. The ID of the user whose contexts to list."
+            },
+          },
+          required: ["user_id"],
         },
       },
     ],
@@ -728,39 +855,186 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     throw new Error(`No arguments provided for tool: ${name}`);
   }
 
+  // Validate user_id is provided for all tools
+  if (!args.user_id) {
+    throw new Error(`user_id is required for tool: ${name}`);
+  }
+
+  // Verify user exists
+  const user = await knowledgeGraphManager.getUser(args.user_id as string);
+  if (!user) {
+    throw new Error(`User with ID ${args.user_id} not found`);
+  }
+
+  const context = (args.context as string) || 'default';
+
   switch (name) {
     case "aim_create_entities":
-      return { content: [{ type: "text", text: JSON.stringify(await knowledgeGraphManager.createEntities(args.entities as Entity[], args.context as string, args.location as 'project' | 'global'), null, 2) }] };
+      return { 
+        content: [{ 
+          type: "text", 
+          text: JSON.stringify(
+            await knowledgeGraphManager.createEntities(
+              args.user_id as string, 
+              args.entities as any[], 
+              context
+            ), 
+            null, 
+            2
+          ) 
+        }] 
+      };
+
     case "aim_create_relations":
-      return { content: [{ type: "text", text: JSON.stringify(await knowledgeGraphManager.createRelations(args.relations as Relation[], args.context as string, args.location as 'project' | 'global'), null, 2) }] };
+      return { 
+        content: [{ 
+          type: "text", 
+          text: JSON.stringify(
+            await knowledgeGraphManager.createRelations(
+              args.user_id as string, 
+              args.relations as any[], 
+              context
+            ), 
+            null, 
+            2
+          ) 
+        }] 
+      };
+
     case "aim_add_observations":
-      return { content: [{ type: "text", text: JSON.stringify(await knowledgeGraphManager.addObservations(args.observations as { entityName: string; contents: string[] }[], args.context as string, args.location as 'project' | 'global'), null, 2) }] };
+      return { 
+        content: [{ 
+          type: "text", 
+          text: JSON.stringify(
+            await knowledgeGraphManager.addObservations(
+              args.user_id as string, 
+              args.observations as any[], 
+              context
+            ), 
+            null, 
+            2
+          ) 
+        }] 
+      };
+
     case "aim_delete_entities":
-      await knowledgeGraphManager.deleteEntities(args.entityNames as string[], args.context as string, args.location as 'project' | 'global');
+      await knowledgeGraphManager.deleteEntities(
+        args.user_id as string, 
+        args.entityNames as string[], 
+        context
+      );
       return { content: [{ type: "text", text: "Entities deleted successfully" }] };
+
     case "aim_delete_observations":
-      await knowledgeGraphManager.deleteObservations(args.deletions as { entityName: string; observations: string[] }[], args.context as string, args.location as 'project' | 'global');
+      await knowledgeGraphManager.deleteObservations(
+        args.user_id as string, 
+        args.deletions as any[], 
+        context
+      );
       return { content: [{ type: "text", text: "Observations deleted successfully" }] };
+
     case "aim_delete_relations":
-      await knowledgeGraphManager.deleteRelations(args.relations as Relation[], args.context as string, args.location as 'project' | 'global');
+      await knowledgeGraphManager.deleteRelations(
+        args.user_id as string, 
+        args.relations as any[], 
+        context
+      );
       return { content: [{ type: "text", text: "Relations deleted successfully" }] };
+
     case "aim_read_graph":
-      return { content: [{ type: "text", text: JSON.stringify(await knowledgeGraphManager.readGraph(args.context as string, args.location as 'project' | 'global'), null, 2) }] };
+      return { 
+        content: [{ 
+          type: "text", 
+          text: JSON.stringify(
+            await knowledgeGraphManager.readGraph(
+              args.user_id as string, 
+              context
+            ), 
+            null, 
+            2
+          ) 
+        }] 
+      };
+
     case "aim_search_nodes":
-      return { content: [{ type: "text", text: JSON.stringify(await knowledgeGraphManager.searchNodes(args.query as string, args.context as string, args.location as 'project' | 'global'), null, 2) }] };
+      return { 
+        content: [{ 
+          type: "text", 
+          text: JSON.stringify(
+            await knowledgeGraphManager.searchNodes(
+              args.user_id as string, 
+              args.query as string, 
+              context
+            ), 
+            null, 
+            2
+          ) 
+        }] 
+      };
+
     case "aim_open_nodes":
-      return { content: [{ type: "text", text: JSON.stringify(await knowledgeGraphManager.openNodes(args.names as string[], args.context as string, args.location as 'project' | 'global'), null, 2) }] };
-    case "aim_list_databases":
-      return { content: [{ type: "text", text: JSON.stringify(await knowledgeGraphManager.listDatabases(), null, 2) }] };
+      return { 
+        content: [{ 
+          type: "text", 
+          text: JSON.stringify(
+            await knowledgeGraphManager.openNodes(
+              args.user_id as string, 
+              args.names as string[], 
+              context
+            ), 
+            null, 
+            2
+          ) 
+        }] 
+      };
+
+    case "aim_list_contexts":
+      return { 
+        content: [{ 
+          type: "text", 
+          text: JSON.stringify(
+            await knowledgeGraphManager.listContexts(args.user_id as string), 
+            null, 
+            2
+          ) 
+        }] 
+      };
+
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
 });
 
 async function main() {
+  // Initialize database
+  await initializeDatabase();
+
+  // Start user management API server
+  const apiServer = app.listen(USER_API_PORT, '0.0.0.0', () => {
+    console.error(`User Management API running on port ${USER_API_PORT}`);
+    console.error(`API Secret: ${USER_API_SECRET}`);
+    console.error('');
+    console.error('API Endpoints:');
+    console.error(`  POST http://localhost:${USER_API_PORT}/users - Create user`);
+    console.error(`  GET  http://localhost:${USER_API_PORT}/users - List users`);
+    console.error(`  GET  http://localhost:${USER_API_PORT}/users/:id - Get user`);
+    console.error(`  GET  http://localhost:${USER_API_PORT}/health - Health check`);
+    console.error('');
+    console.error('Include X-API-Secret header with requests');
+  });
+
+  // Start MCP server
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("Knowledge Graph MCP Server running on stdio");
+
+  // Graceful shutdown
+  process.on('SIGINT', () => {
+    console.error('Shutting down...');
+    apiServer.close(() => {
+      process.exit(0);
+    });
+  });
 }
 
 main().catch((error) => {

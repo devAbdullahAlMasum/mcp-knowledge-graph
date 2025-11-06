@@ -1,315 +1,377 @@
 # MCP Knowledge Graph
 
-**Persistent memory for AI models through a local knowledge graph.**
+**Multi-user persistent memory for AI models through a cloud-based knowledge graph.**
 
-Store and retrieve information across conversations using entities, relations, and observations. Works with Claude Code/Desktop and any MCP-compatible AI platform.
+Store and retrieve information across conversations using entities, relations, and observations with full user isolation. Uses Turso (libsql) cloud database for reliable, scalable storage. Works with Claude Code/Desktop and any MCP-compatible AI platform.
 
-## Why ".aim" and "aim_" prefixes?
+## 🚀 What's New in v2.0
 
-AIM stands for **AI Memory** - the core concept of this knowledge graph system. The three AIM elements provide clear organization and safety:
+- **☁️ Cloud Storage**: Migrated from local files to Turso (libsql) cloud database
+- **👥 Multi-User Support**: Complete user isolation with secure user management
+- **🔐 User Management API**: REST API for creating and managing users
+- **🌐 Scalable Architecture**: Cloud-based storage that scales with your needs
+- **🔒 Secure by Design**: API key protection and user-based data isolation
 
-- **`.aim` directories**: Keep AI memory files organized and easily identifiable
+## Why AIM?
+
+AIM stands for **AI Memory** - the core concept of this knowledge graph system:
+
 - **`aim_` tool prefixes**: Group related memory functions together in multi-tool setups
-- **`_aim` safety markers**: Each memory file starts with `{"type":"_aim","source":"mcp-knowledge-graph"}` to prevent accidental overwrites of unrelated JSONL files
+- **User-based isolation**: Each user has completely separate knowledge graphs
+- **Context organization**: Organize memories by context (work, personal, health, etc.)
 
-This consistent AIM naming makes it obvious which directories, tools, and files belong to our AI memory system.
+## Architecture Overview
 
-## CRITICAL: Understanding `.aim` dir vs `_aim` file marker
-
-**Two different things with similar names:**
-
-- `.aim` = **Project-local directory name** (MUST be named exactly `.aim` for project detection to work)
-- `_aim` = **File safety marker** (appears inside JSONL files: `{"type":"_aim","source":"mcp-knowledge-graph"}`)
-
-**For project-local storage:**
-
-- Directory MUST be named `.aim` in your project root
-- Example: `my-project/.aim/memory.jsonl`
-- The system specifically looks for this exact name
-
-**For global storage (--memory-path):**
-
-- Can be ANY directory you want
-- Examples: `~/yourusername/.aim/`, `~/memories/`, `~/Dropbox/ai-memory/`, `~/Documents/ai-data/`
-- Complete flexibility - choose whatever location works for you
-
-## Storage Logic
-
-**File Location Priority:**
-
-1. **Project with `.aim`** - Uses `.aim/memory.jsonl` (project-local)
-2. **No project/no .aim** - Uses configured global directory
-3. **Contexts** - Adds suffix: `memory-work.jsonl`, `memory-personal.jsonl`
-
-**Safety System:**
-
-- Every memory file starts with `{"type":"_aim","source":"mcp-knowledge-graph"}`
-- System refuses to write to files without this marker
-- Prevents accidental overwrite of unrelated JSONL files
-
-## Master Database Concept
-
-**The master database is your primary memory store** - used by default when no specific database is requested. It's always named `default` in listings and stored as `memory.jsonl`.
-
-- **Default Behavior**: All memory operations use the master database unless you specify a different one
-- **Always Available**: Exists in both project-local and global locations
-- **Primary Storage**: Your main knowledge graph that persists across all conversations
-- **Named Databases**: Optional additional databases (`work`, `personal`, `health`) for organizing specific topics
-
-## Key Features
-
-- **Master Database**: Primary memory store used by default for all operations
-- **Multiple Databases**: Optional named databases for organizing memories by topic
-- **Project Detection**: Automatic project-local memory using `.aim` directories
-- **Location Override**: Force operations to use project or global storage
-- **Safe Operations**: Built-in protection against overwriting unrelated files
-- **Database Discovery**: List all available databases in both locations
+```
+┌─────────────────┐    ┌──────────────────┐    ┌─────────────────┐
+│   MCP Client    │    │  MCP Knowledge   │    │  Turso Cloud    │
+│   (Claude)      │◄──►│  Graph Server    │◄──►│   Database      │
+│                 │    │                  │    │                 │
+└─────────────────┘    └──────────────────┘    └─────────────────┘
+                              │
+                              ▼
+                       ┌──────────────────┐
+                       │ User Management  │
+                       │   REST API       │
+                       │  (Port 3001)     │
+                       └──────────────────┘
+```
 
 ## Quick Start
 
-### Global Memory (Recommended)
+### 1. Set up Turso Database
 
-Add to your `claude_desktop_config.json` or `.claude.json`:
+1. Create a Turso account at [turso.tech](https://turso.tech)
+2. Create a new database:
+   ```bash
+   turso db create mcp-knowledge-graph
+   ```
+3. Get your database URL and auth token:
+   ```bash
+   turso db show mcp-knowledge-graph
+   turso db tokens create mcp-knowledge-graph
+   ```
+
+### 2. Configure Environment
+
+Create a `.env` file in the project root:
+
+```env
+# Turso Database Configuration
+TURSO_DATABASE_URL=libsql://your-database-name.turso.io
+TURSO_AUTH_TOKEN=your-auth-token-here
+
+# User Management API Configuration
+USER_API_PORT=3001
+USER_API_SECRET=your-secret-key-for-user-creation
+
+# Optional: Enable debug logging
+DEBUG=false
+```
+
+### 3. Install and Configure
+
+```bash
+npm install -g mcp-knowledge-graph
+```
+
+Add to your `claude_desktop_config.json`:
 
 ```json
 {
   "mcpServers": {
     "memory": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-knowledge-graph",
-        "--memory-path",
-        "/Users/yourusername/.aim/"
-      ]
+      "command": "mcp-knowledge-graph",
+      "env": {
+        "TURSO_DATABASE_URL": "libsql://your-database-name.turso.io",
+        "TURSO_AUTH_TOKEN": "your-auth-token-here",
+        "USER_API_PORT": "3001",
+        "USER_API_SECRET": "your-secret-key"
+      }
     }
   }
 }
 ```
 
-This creates memory files in your specified directory:
+### 4. Create Users
 
-- `memory.jsonl` - **Master Database** (default for all operations)
-- `memory-work.jsonl` - Work database
-- `memory-personal.jsonl` - Personal database
-- etc.
-
-### Project-Local Memory
-
-In any project, create a `.aim` directory:
+The system includes a REST API for user management. Create users using curl or any HTTP client:
 
 ```bash
-mkdir .aim
+# Create a new user
+curl -X POST http://localhost:3001/users \
+  -H "Content-Type: application/json" \
+  -H "X-API-Secret: your-secret-key" \
+  -d '{"username": "john_doe"}'
+
+# Response:
+{
+  "success": true,
+  "user": {
+    "id": "id_abc123def456",
+    "username": "john_doe",
+    "created_at": "2024-01-01T12:00:00Z"
+  }
+}
 ```
 
-Now memory tools automatically use `.aim/memory.jsonl` (project-local **master database**) instead of global storage when run from this project.
+### 5. Use with AI
 
-## How AI Uses Databases
-
-Once configured, AI models use the **master database by default** or can specify named databases with a `context` parameter. New databases are created automatically - no setup required:
+Once users are created, AI models can use the knowledge graph with the user ID:
 
 ```json
-// Master Database (default - no context needed)
+// Store information for a user
 aim_create_entities({
+  user_id: "id_abc123def456",
   entities: [{
-    name: "John_Doe",
+    name: "John_Smith",
     entityType: "person",
-    observations: ["Met at conference"]
+    observations: ["Met at conference", "Works at TechCorp"]
   }]
 })
 
-// Work database
-aim_create_entities({
-  context: "work",
-  entities: [{
-    name: "Q4_Project",
-    entityType: "project",
-    observations: ["Due December 2024"]
-  }]
-})
-
-// Personal database
-aim_create_entities({
-  context: "personal",
-  entities: [{
-    name: "Mom",
-    entityType: "person",
-    observations: ["Birthday March 15th"]
-  }]
-})
-
-// Master database in specific location
-aim_create_entities({
-  location: "global",
-  entities: [{
-    name: "Important_Info",
-    entityType: "reference",
-    observations: ["Stored in global master database"]
-  }]
+// Retrieve information
+aim_read_graph({
+  user_id: "id_abc123def456"
 })
 ```
 
-## File Organization
+## User Management API
 
-**Global Setup:**
+The system runs a REST API alongside the MCP server for user management:
 
-```tree
-/Users/yourusername/.aim/
-├── memory.jsonl           # Master Database (default)
-├── memory-work.jsonl      # Work database
-├── memory-personal.jsonl  # Personal database
-└── memory-health.jsonl    # Health database
+### Endpoints
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/users` | Create a new user |
+| GET | `/users` | List all users |
+| GET | `/users/:id` | Get specific user |
+| GET | `/health` | Health check |
+
+### Authentication
+
+All endpoints require the `X-API-Secret` header with your configured secret:
+
+```bash
+curl -H "X-API-Secret: your-secret-key" http://localhost:3001/users
 ```
 
-**Project Setup:**
+### Examples
 
-```tree
-my-project/
-├── .aim/
-│   ├── memory.jsonl       # Project Master Database (default)
-│   └── memory-work.jsonl  # Project Work database
-└── src/
+```bash
+# Create user
+curl -X POST http://localhost:3001/users \
+  -H "Content-Type: application/json" \
+  -H "X-API-Secret: your-secret-key" \
+  -d '{"username": "alice"}'
+
+# List users
+curl -H "X-API-Secret: your-secret-key" \
+  http://localhost:3001/users
+
+# Get specific user
+curl -H "X-API-Secret: your-secret-key" \
+  http://localhost:3001/users/id_abc123def456
 ```
 
-## Available Tools
+## MCP Tools
+
+All tools now require a `user_id` parameter for data isolation:
+
+### Core Tools
 
 - `aim_create_entities` - Add new people, projects, events
-- `aim_create_relations` - Link entities together
+- `aim_create_relations` - Link entities together  
 - `aim_add_observations` - Add facts to existing entities
+- `aim_read_graph` - View entire memory for a user
 - `aim_search_nodes` - Find information by keyword
-- `aim_read_graph` - View entire memory
 - `aim_open_nodes` - Retrieve specific entities by name
-- `aim_list_databases` - Show all available databases and current location
+- `aim_list_contexts` - Show available contexts for a user
 - `aim_delete_entities` - Remove entities
 - `aim_delete_observations` - Remove specific facts
 - `aim_delete_relations` - Remove connections
 
 ### Parameters
 
-- `context` (optional) - Specify named database (`work`, `personal`, etc.). Defaults to **master database**
-- `location` (optional) - Force `project` or `global` storage location. Defaults to auto-detection
+- `user_id` (required) - The ID of the user whose data to access
+- `context` (optional) - Organize data by context (default: 'default')
 
-## Database Discovery
+### Context System
 
-Use `aim_list_databases` to see all available databases:
+Organize information into separate knowledge graphs:
 
-```json
-{
-  "project_databases": [
-    "default",      // Master Database (project-local)
-    "project-work"  // Named database
-  ],
-  "global_databases": [
-    "default",      // Master Database (global)
-    "work",
-    "personal",
-    "health"
-  ],
-  "current_location": "project (.aim directory detected)"
-}
+- `default` - General information (used when context is omitted)
+- `work` - Professional/work-related information
+- `personal` - Private/personal information  
+- `health` - Medical/health information
+- Custom contexts - Any descriptive name you choose
+
+## Database Schema
+
+The system uses four main tables:
+
+```sql
+-- Users table
+CREATE TABLE users (
+  id TEXT PRIMARY KEY,
+  username TEXT UNIQUE NOT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Entities table  
+CREATE TABLE entities (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  context TEXT NOT NULL DEFAULT 'default',
+  name TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+  UNIQUE(user_id, context, name)
+);
+
+-- Observations table
+CREATE TABLE observations (
+  id TEXT PRIMARY KEY,
+  entity_id TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE
+);
+
+-- Relations table
+CREATE TABLE relations (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  context TEXT NOT NULL DEFAULT 'default',
+  from_entity TEXT NOT NULL,
+  to_entity TEXT NOT NULL,
+  relation_type TEXT NOT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+  UNIQUE(user_id, context, from_entity, to_entity, relation_type)
+);
 ```
 
-**Key Points:**
+## Usage Examples
 
-- **"default"** = Master Database in both locations
-- **Current location** shows whether you're using project or global storage
-- **Master database exists everywhere** - it's your primary memory store
-- **Named databases** are optional additions for specific topics
+### Basic Usage
 
-## Configuration Examples
+```javascript
+// Create entities for a user
+aim_create_entities({
+  user_id: "id_abc123def456",
+  entities: [{
+    name: "Alice_Johnson",
+    entityType: "person", 
+    observations: ["Software engineer", "Likes coffee"]
+  }]
+})
 
-**Important:** Always specify `--memory-path` to control where your memory files are stored.
+// Create relationships
+aim_create_relations({
+  user_id: "id_abc123def456",
+  relations: [{
+    from: "Alice_Johnson",
+    to: "TechCorp",
+    relationType: "works_at"
+  }]
+})
 
-**Home directory:**
-
-```json
-{
-  "mcpServers": {
-    "memory": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-knowledge-graph",
-        "--memory-path",
-        "/Users/yourusername/.aim"
-      ]
-    }
-  }
-}
+// Search for information
+aim_search_nodes({
+  user_id: "id_abc123def456",
+  query: "engineer"
+})
 ```
 
-**Custom location (e.g., Dropbox):**
+### Context-Based Organization
 
-```json
-{
-  "mcpServers": {
-    "memory": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-knowledge-graph",
-        "--memory-path",
-        "/Users/yourusername/Dropbox/.aim"
-      ]
-    }
-  }
-}
+```javascript
+// Work context
+aim_create_entities({
+  user_id: "id_abc123def456",
+  context: "work",
+  entities: [{
+    name: "Q4_Project",
+    entityType: "project",
+    observations: ["Due December 2024", "High priority"]
+  }]
+})
+
+// Personal context  
+aim_create_entities({
+  user_id: "id_abc123def456",
+  context: "personal",
+  entities: [{
+    name: "Mom",
+    entityType: "person",
+    observations: ["Birthday March 15th", "Loves gardening"]
+  }]
+})
+
+// List available contexts
+aim_list_contexts({
+  user_id: "id_abc123def456"
+})
 ```
 
-**Auto-approve all operations:**
+## Migration from v1.x
 
-```json
-{
-  "mcpServers": {
-    "memory": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-knowledge-graph",
-        "--memory-path",
-        "/Users/yourusername/.aim"
-      ],
-      "autoapprove": [
-        "aim_create_entities",
-        "aim_create_relations",
-        "aim_add_observations",
-        "aim_search_nodes",
-        "aim_read_graph",
-        "aim_open_nodes",
-        "aim_list_databases"
-      ]
-    }
-  }
-}
-```
+If you're upgrading from the file-based version:
+
+1. **Export your data**: Use the old version to export your knowledge graphs
+2. **Set up Turso**: Create your cloud database
+3. **Create users**: Use the API to create user accounts
+4. **Import data**: Use the new MCP tools to recreate your knowledge graphs
+5. **Update configuration**: Switch to the new environment-based configuration
+
+## Security Considerations
+
+- **API Secret**: Keep your `USER_API_SECRET` secure and rotate it regularly
+- **Database Access**: Turso auth tokens should be kept secure
+- **User Isolation**: Each user's data is completely isolated
+- **Network Security**: The API runs on localhost by default
 
 ## Troubleshooting
 
-**"File does not contain required _aim safety marker" error:**
+### Common Issues
 
-- The file may not belong to this system
-- Manual JSONL files need `{"type":"_aim","source":"mcp-knowledge-graph"}` as first line
-- If you created the file manually, add the `_aim` marker or delete and let the system recreate it
+**"User with ID not found" error:**
+- Ensure the user exists by calling the `/users` API endpoint
+- Verify you're using the correct user ID
 
-**Memories going to unexpected locations:**
+**"Invalid API secret" error:**
+- Check that `X-API-Secret` header matches your configured secret
+- Verify the secret is set in your environment
 
-- Check if you're in a project directory with `.aim` folder (uses project-local storage)
-- Otherwise uses the configured global `--memory-path` directory
-- Use `aim_list_databases` to see all available databases and current location
-- Use `ls .aim/` or `ls /Users/yourusername/.aim/` to see your memory files
+**Database connection errors:**
+- Verify your Turso database URL and auth token
+- Check that your database is active in the Turso dashboard
 
-**Too many similar databases:**
+**Port conflicts:**
+- Change `USER_API_PORT` if port 3001 is already in use
+- Ensure the port is not blocked by firewall
 
-- AI models try to use consistent names, but may create variations
-- Manually delete unwanted database files if needed
-- Encourage AI to use simple, consistent database names
-- **Remember**: Master database is always available as the default - named databases are optional
+### Debug Mode
+
+Enable debug logging by setting `DEBUG=true` in your environment:
+
+```env
+DEBUG=true
+```
 
 ## Requirements
 
 - Node.js 18+
+- Turso database account
 - MCP-compatible AI platform
 
 ## License
 
 MIT
+
+## Contributing
+
+Contributions welcome! Please read our contributing guidelines and submit pull requests to our GitHub repository.
